@@ -402,11 +402,21 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ onStartExam 
                       exam.isPublishedResults ? (
                         <div className="text-right">
                           <span className="text-xs text-slate-400 block">
-                            {exam.isRemedial ? 'Nilai Akhir (Maks KKM):' : 'Nilai Anda:'}
+                            {exam.isRemedial ? 'Nilai Akhir Remedial:' : 'Nilai Anda:'}
                           </span>
-                          <span className="text-lg font-bold font-mono text-indigo-600">
-                            {exam.score} / {exam.isRemedial ? exam.kktpScore || 75 : 100}
-                          </span>
+                          {exam.isRemedial ? (
+                            <span
+                              className={`inline-block mt-0.5 text-sm font-bold ${
+                                exam.isRemedialPassed ? 'text-teal-700' : 'text-rose-600'
+                              }`}
+                            >
+                              {exam.isRemedialPassed ? 'Lulus Remedial' : 'Masih Remedial'}
+                            </span>
+                          ) : (
+                            <span className="text-lg font-bold font-mono text-indigo-600">
+                              {exam.score} / 100
+                            </span>
+                          )}
                         </div>
                       ) : (
                         <span className="text-xs text-slate-400 italic">Nilai belum dipublikasikan</span>
