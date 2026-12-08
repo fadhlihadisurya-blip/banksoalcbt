@@ -400,24 +400,29 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ onStartExam 
                   <div>
                     {exam.studentStatus === 'completed' ? (
                       exam.isPublishedResults ? (
-                        <div className="text-right">
-                          <span className="text-xs text-slate-400 block">
-                            {exam.isRemedial ? 'Nilai Akhir Remedial:' : 'Nilai Anda:'}
-                          </span>
-                          {exam.isRemedial ? (
-                            <span
-                              className={`inline-block mt-0.5 text-sm font-bold ${
-                                exam.isRemedialPassed ? 'text-teal-700' : 'text-rose-600'
-                              }`}
-                            >
-                              {exam.isRemedialPassed ? 'Lulus Remedial' : 'Masih Remedial'}
-                            </span>
-                          ) : (
-                            <span className="text-lg font-bold font-mono text-indigo-600">
-                              {exam.score} / 100
-                            </span>
-                          )}
-                        </div>
+                        (() => {
+                          const isRemedialExam = Boolean(exam.isRemedial || exam.id?.startsWith('rem_'));
+                          return (
+                            <div className="text-right">
+                              <span className="text-xs text-slate-400 block">
+                                {isRemedialExam ? 'Nilai Akhir Remedial:' : 'Nilai Anda:'}
+                              </span>
+                              {isRemedialExam ? (
+                                <span
+                                  className={`inline-block mt-0.5 text-sm font-bold ${
+                                    exam.isRemedialPassed ? 'text-teal-700' : 'text-rose-600'
+                                  }`}
+                                >
+                                  {exam.isRemedialPassed ? 'Lulus Remedial' : 'Masih Remedial'}
+                                </span>
+                              ) : (
+                                <span className="text-lg font-bold font-mono text-indigo-600">
+                                  {exam.score} / 100
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })()
                       ) : (
                         <span className="text-xs text-slate-400 italic">Nilai belum dipublikasikan</span>
                       )

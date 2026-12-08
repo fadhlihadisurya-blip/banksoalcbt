@@ -424,7 +424,7 @@ export const ExamResultsView: React.FC<ExamResultsViewProps> = ({
                             <span className="text-slate-400 tracking-widest" title="Nilai disembunyikan oleh Admin/Guru">
                               ***
                             </span>
-                          ) : r.isRemedial ? (
+                          ) : r.isRemedial || r.examId?.startsWith('rem_') ? (
                             <span
                               className={`font-sans text-xs font-bold ${
                                 r.isRemedialPassed ? 'text-teal-700' : 'text-rose-600'
