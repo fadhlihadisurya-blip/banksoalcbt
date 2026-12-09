@@ -1,9 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { api } from '../../lib/api';
-import { MonitoringPayload, MonitoringStudent, Exam } from '../../types/cbt';
-import { db } from '../../lib/firebase';
-import { collection, doc, onSnapshot, query, where } from 'firebase/firestore';
+import { MonitoringPayload, MonitoringStudent, Exam, clampMonitoringRefreshSeconds } from '../../types/cbt';
 import { useAuth } from '../../context/AuthContext';
+import { useSettings } from '../../context/SettingsContext';
 import {
   Activity,
   AlertTriangle,
@@ -33,6 +32,8 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({
   onOpenTokenModal,
 }) => {
   const { user } = useAuth();
+  const { settings } = useSettings();
+  const refreshSeconds = clampMonitoringRefreshSeconds(settings.monitoringRefreshSeconds);
   const isAdmin = user?.role === 'admin';
   const [exams, setExams] = useState<Exam[]>([]);
   const [currentExamId, setCurrentExamId] = useState<string>(selectedExamId || '');
@@ -62,45 +63,24 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({
   useEffect(() => {
     if (!currentExamId) return;
     fetchMonitoring();
-    const interval = setInterval(fetchMonitoring, 4000); // Poll every 4 seconds for live telemetry
 
-    // Real-time Firestore listeners so toggle & live answers sync immediately across Admin & Teacher
-    const unsubExam = onSnapshot(
-      doc(db, 'exams', currentExamId),
-      (snap) => {
-        if (snap.exists()) {
-          const nextShow = Boolean(snap.data()?.showLiveScore);
-          setMonitoringData((prev) => {
-            if (!prev || prev.exam.id !== currentExamId) return prev;
-            if (Boolean(prev.exam.showLiveScore) === nextShow) return prev;
-            return {
-              ...prev,
-              exam: {
-                ...prev.exam,
-                showLiveScore: nextShow,
-              },
-            };
-          });
-          fetchMonitoring();
-        }
-      },
-      (err) => console.warn('[LiveMonitoring] Exam snapshot warning:', err)
-    );
+    const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      fetchMonitoring();
+    }, refreshSeconds * 1000);
 
-    const unsubSessions = onSnapshot(
-      query(collection(db, 'exam_sessions'), where('examId', '==', currentExamId)),
-      () => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
         fetchMonitoring();
-      },
-      (err) => console.warn('[LiveMonitoring] Sessions snapshot warning:', err)
-    );
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
       clearInterval(interval);
-      unsubExam();
-      unsubSessions();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [currentExamId]);
+  }, [currentExamId, refreshSeconds]);
 
   const loadExamsList = async () => {
     try {
@@ -230,7 +210,7 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({
             Live Monitoring Pengawas Ujian
           </h2>
           <div className="flex items-center gap-2 text-xs text-slate-500 mt-1">
-            <span>Pembaruan Real-Time (Setiap 4 Detik)</span>
+            <span>Pembaruan Berkala (Setiap {refreshSeconds} Detik)</span>
             <span>·</span>
             <span>Deteksi Pelanggaran & Telemetri Sesi</span>
           </div>

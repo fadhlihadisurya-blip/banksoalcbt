@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useAuth } from '../../context/AuthContext';
+import { useSettings } from '../../context/SettingsContext';
 import { api } from '../../lib/api';
-import { Exam, ExamSession, StudentQuestionItem } from '../../types/cbt';
+import { Exam, ExamSession, StudentQuestionItem, clampExamHeartbeatSeconds } from '../../types/cbt';
 import {
   Clock,
   ShieldAlert,
@@ -49,6 +50,8 @@ export const ExamTakingView: React.FC<ExamTakingViewProps> = ({
   onExit,
 }) => {
   const { user } = useAuth();
+  const { settings } = useSettings();
+  const heartbeatSeconds = clampExamHeartbeatSeconds(settings.examHeartbeatSeconds);
   const safeQuestions = Array.isArray(questions) ? questions : [];
 
   // State
@@ -95,6 +98,7 @@ export const ExamTakingView: React.FC<ExamTakingViewProps> = ({
   const answersRef = useRef(answers);
   const doubtfulFlagsRef = useRef(doubtfulFlags);
   const currentIndexRef = useRef(currentIndex);
+  const saveDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     remainingSecondsRef.current = remainingSeconds;
@@ -256,82 +260,80 @@ export const ExamTakingView: React.FC<ExamTakingViewProps> = ({
     return () => clearInterval(interval);
   }, []);
 
-  // Periodic autosave to server every 8 seconds
-  useEffect(() => {
-    const autosaveTimer = setInterval(async () => {
-      if (!user?.id) return;
-      try {
-        setAutosaveStatus('saving');
-        await api.autosaveExam(examId, user.id, {
-          answers: answersRef.current,
-          doubtfulFlags: doubtfulFlagsRef.current,
-          currentQuestionIndex: currentIndexRef.current,
-          remainingSeconds: remainingSecondsRef.current,
-        });
-        incrementStudentSave(user.id);
-      } catch (err) {
-        console.error('Autosave error:', err);
-      } finally {
-        setAutosaveStatus('saved');
-      }
-    }, 8000);
-
-    return () => clearInterval(autosaveTimer);
-  }, [examId, user?.id]);
-
-  // Handle immediate answer change
-  const handleSelectAnswer = async (questionId: string, val: any) => {
-    const updated = { ...answersRef.current, [questionId]: val };
-    answersRef.current = updated;
-    setAnswers(updated);
-
-    // Save immediately to backend
-    if (user?.id) {
-      setAutosaveStatus('saving');
-      try {
-        await api.autosaveExam(examId, user.id, {
-          answers: updated,
-          doubtfulFlags: doubtfulFlagsRef.current,
-          currentQuestionIndex: currentIndexRef.current,
-          remainingSeconds: remainingSecondsRef.current,
-        });
-        incrementStudentSave(user.id);
-      } catch (err) {
-        console.error(err);
-      } finally {
-        setAutosaveStatus('saved');
-      }
+  const flushAutosaveNow = async () => {
+    if (saveDebounceRef.current) {
+      clearTimeout(saveDebounceRef.current);
+      saveDebounceRef.current = null;
+    }
+    if (!user?.id) return;
+    setAutosaveStatus('saving');
+    try {
+      await api.autosaveExam(examId, user.id, {
+        answers: answersRef.current,
+        doubtfulFlags: doubtfulFlagsRef.current,
+        currentQuestionIndex: currentIndexRef.current,
+        remainingSeconds: remainingSecondsRef.current,
+      });
+      incrementStudentSave(user.id);
+    } catch (err) {
+      console.error('Autosave error:', err);
+    } finally {
+      setAutosaveStatus('saved');
     }
   };
 
-  const handleToggleDoubtful = async (questionId: string) => {
+  const scheduleAutosave = (delayMs: number) => {
+    if (!user?.id) return;
+    if (saveDebounceRef.current) {
+      clearTimeout(saveDebounceRef.current);
+    }
+    setAutosaveStatus('saving');
+    saveDebounceRef.current = setTimeout(() => {
+      saveDebounceRef.current = null;
+      void flushAutosaveNow();
+    }, delayMs);
+  };
+
+  // Periodic heartbeat & autosave to server based on school settings
+  useEffect(() => {
+    const autosaveTimer = setInterval(() => {
+      if (!user?.id) return;
+      void flushAutosaveNow();
+    }, heartbeatSeconds * 1000);
+
+    return () => {
+      clearInterval(autosaveTimer);
+      if (saveDebounceRef.current) {
+        clearTimeout(saveDebounceRef.current);
+        saveDebounceRef.current = null;
+      }
+    };
+  }, [examId, user?.id, heartbeatSeconds]);
+
+  // Handle immediate state update + debounced backend save
+  const handleSelectAnswer = (questionId: string, val: any, debounceMs = 600) => {
+    const updated = { ...answersRef.current, [questionId]: val };
+    answersRef.current = updated;
+    setAnswers(updated);
+    scheduleAutosave(debounceMs);
+  };
+
+  const handleToggleDoubtful = (questionId: string) => {
     if (!questionId) return;
     const nextValue = !doubtfulFlagsRef.current[questionId];
     const updated = { ...doubtfulFlagsRef.current, [questionId]: nextValue };
     doubtfulFlagsRef.current = updated;
     setDoubtfulFlags(updated);
-
-    if (user?.id) {
-      setAutosaveStatus('saving');
-      try {
-        await api.autosaveExam(examId, user.id, {
-          answers: answersRef.current,
-          doubtfulFlags: updated,
-          currentQuestionIndex: currentIndexRef.current,
-          remainingSeconds: remainingSecondsRef.current,
-        });
-        incrementStudentSave(user.id);
-      } catch (err) {
-        console.error(err);
-      } finally {
-        setAutosaveStatus('saved');
-      }
-    }
+    scheduleAutosave(600);
   };
 
   // Final submission
   const handleFinalSubmit = async () => {
     if (!user?.id || isSubmitting) return;
+    if (saveDebounceRef.current) {
+      clearTimeout(saveDebounceRef.current);
+      saveDebounceRef.current = null;
+    }
     setIsSubmitting(true);
     setSubmitError('');
     try {
@@ -718,7 +720,10 @@ export const ExamTakingView: React.FC<ExamTakingViewProps> = ({
                   <label className="block text-xs text-slate-400">Tuliskan jawaban uraian Anda:</label>
                   <textarea
                     value={answers[currentQ.id] || ''}
-                    onChange={(e) => handleSelectAnswer(currentQ.id, e.target.value)}
+                    onChange={(e) => handleSelectAnswer(currentQ.id, e.target.value, 1800)}
+                    onBlur={() => {
+                      void flushAutosaveNow();
+                    }}
                     rows={6}
                     placeholder="Ketikkan argumen dan perhitungan Anda di sini..."
                     className="w-full p-4 bg-slate-800 border border-slate-700 rounded-xl text-sm text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"

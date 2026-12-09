@@ -1,6 +1,11 @@
 import { firestoreStore } from './firestoreStore';
 import { hashPasswordAsync } from './passwordUtils';
-import { DEFAULT_TEACHER_MENUS } from '../types/cbt';
+import {
+  DEFAULT_TEACHER_MENUS,
+  DEFAULT_CACHE_TTL_MINUTES,
+  DEFAULT_MONITORING_REFRESH_SECONDS,
+  DEFAULT_EXAM_HEARTBEAT_SECONDS,
+} from '../types/cbt';
 
 const STORAGE_KEY = 'cbt_database_cache_v2';
 
@@ -25,6 +30,9 @@ const EMPTY_DB = {
     academicYearText: '2024/2025 Genap',
     teacherMenus: { ...DEFAULT_TEACHER_MENUS },
     showDeleteExamAction: true,
+    cacheTtlMinutes: DEFAULT_CACHE_TTL_MINUTES,
+    monitoringRefreshSeconds: DEFAULT_MONITORING_REFRESH_SECONDS,
+    examHeartbeatSeconds: DEFAULT_EXAM_HEARTBEAT_SECONDS,
   },
   activityLogs: [],
 };

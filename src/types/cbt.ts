@@ -504,6 +504,28 @@ export function normalizeTeacherMenus(raw?: Partial<Record<TeacherMenuKey, boole
   };
 }
 
+export const DEFAULT_CACHE_TTL_MINUTES = 15;
+export const DEFAULT_MONITORING_REFRESH_SECONDS = 12;
+export const DEFAULT_EXAM_HEARTBEAT_SECONDS = 35;
+
+export function clampCacheTtlMinutes(val: unknown): number {
+  const n = Math.round(Number(val));
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_CACHE_TTL_MINUTES;
+  return Math.min(120, Math.max(1, n));
+}
+
+export function clampMonitoringRefreshSeconds(val: unknown): number {
+  const n = Math.round(Number(val));
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_MONITORING_REFRESH_SECONDS;
+  return Math.min(120, Math.max(4, n));
+}
+
+export function clampExamHeartbeatSeconds(val: unknown): number {
+  const n = Math.round(Number(val));
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_EXAM_HEARTBEAT_SECONDS;
+  return Math.min(120, Math.max(10, n));
+}
+
 export interface SchoolSettings {
   schoolName: string;
   schoolLogoUrl: string;
@@ -512,5 +534,8 @@ export interface SchoolSettings {
   academicYearText?: string;
   teacherMenus?: TeacherMenuVisibility;
   showDeleteExamAction?: boolean;
+  cacheTtlMinutes?: number;
+  monitoringRefreshSeconds?: number;
+  examHeartbeatSeconds?: number;
 }
 

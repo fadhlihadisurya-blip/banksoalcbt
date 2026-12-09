@@ -1,6 +1,4 @@
 import React, { useEffect, useState } from 'react';
-import { collection, onSnapshot } from 'firebase/firestore';
-import { db } from '../../lib/firebase';
 import { api } from '../../lib/api';
 import { useSettings } from '../../context/SettingsContext';
 import {
@@ -45,24 +43,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onNavigate }) =>
 
   useEffect(() => {
     loadData();
-
-    const unsub = onSnapshot(
-      collection(db, 'activity_logs'),
-      (snap) => {
-        const realtimeLogs = snap.docs
-          .map((d) => ({ id: d.id, ...(d.data() as Omit<ActivityLogItem, 'id'>) }))
-          .sort(
-            (a, b) =>
-              new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime()
-          );
-        setLogs(realtimeLogs.slice(0, 30));
-      },
-      (err) => {
-        console.warn('[AdminDashboard] Realtime logs warning:', err);
-      }
-    );
-
-    return () => unsub();
   }, []);
 
   const loadData = async () => {

@@ -8,6 +8,8 @@ import {
   deleteDoc,
   query,
   where,
+  orderBy,
+  limit,
   writeBatch,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
@@ -20,7 +22,17 @@ import {
 import { generateRandomPassword, hashPasswordAsync } from './passwordUtils';
 import { computeLiveStudentScore } from './liveScore';
 import { isQuestionInExamScope, questionMatchesScopeUnit, evaluateScopeAvailability } from './examPool';
-import { DEFAULT_TEACHER_MENUS, normalizeTeacherMenus, RemedialMode } from '../types/cbt';
+import {
+  DEFAULT_TEACHER_MENUS,
+  normalizeTeacherMenus,
+  DEFAULT_CACHE_TTL_MINUTES,
+  DEFAULT_MONITORING_REFRESH_SECONDS,
+  DEFAULT_EXAM_HEARTBEAT_SECONDS,
+  clampCacheTtlMinutes,
+  clampMonitoringRefreshSeconds,
+  clampExamHeartbeatSeconds,
+  RemedialMode,
+} from '../types/cbt';
 import {
   extractWrongQuestionDetails,
   selectRemedialQuestions,
@@ -68,6 +80,9 @@ const DEFAULT_SETTINGS = {
   academicYearText: '2024/2025 Genap',
   teacherMenus: { ...DEFAULT_TEACHER_MENUS },
   showDeleteExamAction: true,
+  cacheTtlMinutes: DEFAULT_CACHE_TTL_MINUTES,
+  monitoringRefreshSeconds: DEFAULT_MONITORING_REFRESH_SECONDS,
+  examHeartbeatSeconds: DEFAULT_EXAM_HEARTBEAT_SECONDS,
 };
 
 async function findTaxonomyDocRef(type: string, id: string) {
@@ -102,6 +117,9 @@ export const firestoreStore = {
             teacherMenus: normalizeTeacherMenus(data?.teacherMenus),
             showDeleteExamAction:
               data?.showDeleteExamAction !== undefined ? Boolean(data.showDeleteExamAction) : true,
+            cacheTtlMinutes: clampCacheTtlMinutes(data?.cacheTtlMinutes),
+            monitoringRefreshSeconds: clampMonitoringRefreshSeconds(data?.monitoringRefreshSeconds),
+            examHeartbeatSeconds: clampExamHeartbeatSeconds(data?.examHeartbeatSeconds),
           },
         };
       }
@@ -132,6 +150,15 @@ export const firestoreStore = {
             : current?.showDeleteExamAction !== undefined
             ? Boolean(current.showDeleteExamAction)
             : true,
+        cacheTtlMinutes: clampCacheTtlMinutes(
+          settingsData?.cacheTtlMinutes ?? current?.cacheTtlMinutes
+        ),
+        monitoringRefreshSeconds: clampMonitoringRefreshSeconds(
+          settingsData?.monitoringRefreshSeconds ?? current?.monitoringRefreshSeconds
+        ),
+        examHeartbeatSeconds: clampExamHeartbeatSeconds(
+          settingsData?.examHeartbeatSeconds ?? current?.examHeartbeatSeconds
+        ),
         updatedAt: new Date().toISOString(),
       });
       await setDoc(ref, updated, { merge: true });
@@ -145,10 +172,10 @@ export const firestoreStore = {
   getActivityLogs: async () => {
     const path = 'activity_logs';
     try {
-      const snap = await getDocs(collection(db, path));
-      const logs = snap.docs
-        .map((d) => d.data())
-        .sort((a: any, b: any) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime());
+      const snap = await getDocs(
+        query(collection(db, path), orderBy('timestamp', 'desc'), limit(50))
+      );
+      const logs = snap.docs.map((d) => d.data());
       return { logs };
     } catch (error) {
       handleFirestoreError(error, OperationType.LIST, path);
@@ -1554,13 +1581,20 @@ export const firestoreStore = {
           : session.remainingSeconds;
       const lastHeartbeat = new Date().toISOString();
 
-      await updateDoc(ref, stripUndefinedDeep({
-        answers: nextAnswers,
-        doubtfulFlags: nextFlags,
-        currentQuestionIndex: nextIndex,
-        remainingSeconds: nextRemaining,
-        lastHeartbeat,
-      }));
+      const prevDigest = JSON.stringify({ a: session.answers || {}, f: session.doubtfulFlags || {} });
+      const nextDigest = JSON.stringify({ a: nextAnswers, f: nextFlags });
+      const prevHeartbeatMs = session.lastHeartbeat ? new Date(session.lastHeartbeat).getTime() : 0;
+      const shouldWrite = prevDigest !== nextDigest || Date.now() - prevHeartbeatMs >= 45000;
+
+      if (shouldWrite) {
+        await updateDoc(ref, stripUndefinedDeep({
+          answers: nextAnswers,
+          doubtfulFlags: nextFlags,
+          currentQuestionIndex: nextIndex,
+          remainingSeconds: nextRemaining,
+          lastHeartbeat,
+        }));
+      }
 
       const answeredCount = Object.values(nextAnswers).filter(
         (v: any) => v !== undefined && v !== null && v !== '' && !(Array.isArray(v) && v.length === 0)

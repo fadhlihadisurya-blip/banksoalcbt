@@ -1,10 +1,14 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
-import { doc, onSnapshot } from 'firebase/firestore';
-import { db } from '../lib/firebase';
 import {
   SchoolSettings,
   DEFAULT_TEACHER_MENUS,
   normalizeTeacherMenus,
+  DEFAULT_CACHE_TTL_MINUTES,
+  DEFAULT_MONITORING_REFRESH_SECONDS,
+  DEFAULT_EXAM_HEARTBEAT_SECONDS,
+  clampCacheTtlMinutes,
+  clampMonitoringRefreshSeconds,
+  clampExamHeartbeatSeconds,
 } from '../types/cbt';
 import { api } from '../lib/api';
 
@@ -16,6 +20,9 @@ const DEFAULT_SETTINGS: SchoolSettings = {
   academicYearText: '2024/2025 Genap',
   teacherMenus: { ...DEFAULT_TEACHER_MENUS },
   showDeleteExamAction: true,
+  cacheTtlMinutes: DEFAULT_CACHE_TTL_MINUTES,
+  monitoringRefreshSeconds: DEFAULT_MONITORING_REFRESH_SECONDS,
+  examHeartbeatSeconds: DEFAULT_EXAM_HEARTBEAT_SECONDS,
 };
 
 interface SettingsContextType {
@@ -36,6 +43,9 @@ function mergeWithDefaultSettings(raw?: Partial<SchoolSettings> | null): SchoolS
       raw?.showDeleteExamAction !== undefined
         ? Boolean(raw.showDeleteExamAction)
         : DEFAULT_SETTINGS.showDeleteExamAction,
+    cacheTtlMinutes: clampCacheTtlMinutes(raw?.cacheTtlMinutes),
+    monitoringRefreshSeconds: clampMonitoringRefreshSeconds(raw?.monitoringRefreshSeconds),
+    examHeartbeatSeconds: clampExamHeartbeatSeconds(raw?.examHeartbeatSeconds),
   };
 }
 
@@ -58,20 +68,6 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   useEffect(() => {
     fetchSettings();
-
-    const unsub = onSnapshot(
-      doc(db, 'settings', 'school_info'),
-      (snap) => {
-        if (snap.exists()) {
-          setSettings(mergeWithDefaultSettings(snap.data() as Partial<SchoolSettings>));
-        }
-      },
-      (err) => {
-        console.warn('[SettingsContext] Realtime settings listener warning:', err);
-      }
-    );
-
-    return () => unsub();
   }, []);
 
   const updateSettings = async (newSettings: Partial<SchoolSettings>) => {

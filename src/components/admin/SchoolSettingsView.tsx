@@ -19,13 +19,22 @@ import {
   Award,
   ClipboardCheck,
   Trash2,
+  Gauge,
+  Timer,
+  Server,
 } from 'lucide-react';
 import { useSettings } from '../../context/SettingsContext';
 import {
   DEFAULT_TEACHER_MENUS,
+  DEFAULT_CACHE_TTL_MINUTES,
+  DEFAULT_MONITORING_REFRESH_SECONDS,
+  DEFAULT_EXAM_HEARTBEAT_SECONDS,
   TeacherMenuKey,
   TeacherMenuVisibility,
   normalizeTeacherMenus,
+  clampCacheTtlMinutes,
+  clampMonitoringRefreshSeconds,
+  clampExamHeartbeatSeconds,
 } from '../../types/cbt';
 
 const PRESET_BACKGROUNDS = [
@@ -145,6 +154,9 @@ export const SchoolSettingsView: React.FC = () => {
     appSubtitle: string;
     teacherMenus: TeacherMenuVisibility;
     showDeleteExamAction: boolean;
+    cacheTtlMinutes: number;
+    monitoringRefreshSeconds: number;
+    examHeartbeatSeconds: number;
   }>({
     schoolName: settings.schoolName || 'SMAN 1 PRESTASI BANGSA',
     schoolLogoUrl: settings.schoolLogoUrl || '',
@@ -152,6 +164,9 @@ export const SchoolSettingsView: React.FC = () => {
     appSubtitle: settings.appSubtitle || 'CBT Portal · TP 2024/2025 Genap',
     teacherMenus: normalizeTeacherMenus(settings.teacherMenus),
     showDeleteExamAction: settings.showDeleteExamAction !== false,
+    cacheTtlMinutes: clampCacheTtlMinutes(settings.cacheTtlMinutes),
+    monitoringRefreshSeconds: clampMonitoringRefreshSeconds(settings.monitoringRefreshSeconds),
+    examHeartbeatSeconds: clampExamHeartbeatSeconds(settings.examHeartbeatSeconds),
   });
 
   const [saving, setSaving] = useState(false);
@@ -167,6 +182,9 @@ export const SchoolSettingsView: React.FC = () => {
       appSubtitle: settings.appSubtitle || 'CBT Portal · TP 2024/2025 Genap',
       teacherMenus: normalizeTeacherMenus(settings.teacherMenus),
       showDeleteExamAction: settings.showDeleteExamAction !== false,
+      cacheTtlMinutes: clampCacheTtlMinutes(settings.cacheTtlMinutes),
+      monitoringRefreshSeconds: clampMonitoringRefreshSeconds(settings.monitoringRefreshSeconds),
+      examHeartbeatSeconds: clampExamHeartbeatSeconds(settings.examHeartbeatSeconds),
     });
   }, [
     settings.schoolName,
@@ -175,6 +193,9 @@ export const SchoolSettingsView: React.FC = () => {
     settings.appSubtitle,
     settings.teacherMenus,
     settings.showDeleteExamAction,
+    settings.cacheTtlMinutes,
+    settings.monitoringRefreshSeconds,
+    settings.examHeartbeatSeconds,
   ]);
 
   const handleToggleTeacherMenu = (key: TeacherMenuKey) => {
@@ -254,9 +275,16 @@ export const SchoolSettingsView: React.FC = () => {
     setSaving(true);
     setToastMessage(null);
     setErrorMessage(null);
+    const sanitizedPayload = {
+      ...formState,
+      cacheTtlMinutes: clampCacheTtlMinutes(formState.cacheTtlMinutes),
+      monitoringRefreshSeconds: clampMonitoringRefreshSeconds(formState.monitoringRefreshSeconds),
+      examHeartbeatSeconds: clampExamHeartbeatSeconds(formState.examHeartbeatSeconds),
+    };
+    setFormState(sanitizedPayload);
     try {
-      await updateSettings(formState);
-      setToastMessage('Pengaturan sekolah, branding visual, dan visibilitas menu guru berhasil disimpan!');
+      await updateSettings(sanitizedPayload);
+      setToastMessage('Pengaturan sekolah, branding visual, menu guru, dan sinkronisasi kuota berhasil disimpan!');
       setTimeout(() => setToastMessage(null), 4000);
     } catch (err: any) {
       setErrorMessage('Gagal menyimpan pengaturan: ' + (err.message || 'Terjadi kesalahan.'));
@@ -273,6 +301,9 @@ export const SchoolSettingsView: React.FC = () => {
       appSubtitle: 'CBT Portal · TP 2024/2025 Genap',
       teacherMenus: { ...DEFAULT_TEACHER_MENUS },
       showDeleteExamAction: true,
+      cacheTtlMinutes: DEFAULT_CACHE_TTL_MINUTES,
+      monitoringRefreshSeconds: DEFAULT_MONITORING_REFRESH_SECONDS,
+      examHeartbeatSeconds: DEFAULT_EXAM_HEARTBEAT_SECONDS,
     };
     setFormState(defaults);
     setConfirmResetOpen(false);
@@ -779,6 +810,152 @@ export const SchoolSettingsView: React.FC = () => {
                   }`}
                 />
               </button>
+            </div>
+          </div>
+        </div>
+
+        {/* SECTION 5: PENGATURAN EFISIENSI KUOTA & SINKRONISASI */}
+        <div className="bg-white rounded-2xl p-6 border border-slate-200 shadow-xs space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100">
+            <div>
+              <div className="flex items-center gap-2 text-slate-900 font-bold text-sm">
+                <Gauge className="w-4 h-4 text-indigo-600" />
+                <span>5. Efisiensi Kuota & Interval Sinkronisasi</span>
+              </div>
+              <p className="text-[11px] text-slate-500 mt-1">
+                Atur interval cache server, pembaruan monitoring pengawas, serta heartbeat penyimpanan jawaban ujian untuk menyeimbangkan kecepatan dan penghematan kuota database.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() =>
+                  setFormState((prev) => ({
+                    ...prev,
+                    cacheTtlMinutes: 5,
+                    monitoringRefreshSeconds: 6,
+                    examHeartbeatSeconds: 20,
+                  }))
+                }
+                className="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-200 transition-colors"
+              >
+                Responsif (5m / 6d / 20d)
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setFormState((prev) => ({
+                    ...prev,
+                    cacheTtlMinutes: DEFAULT_CACHE_TTL_MINUTES,
+                    monitoringRefreshSeconds: DEFAULT_MONITORING_REFRESH_SECONDS,
+                    examHeartbeatSeconds: DEFAULT_EXAM_HEARTBEAT_SECONDS,
+                  }))
+                }
+                className="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border border-indigo-200 transition-colors"
+              >
+                Hemat Kuota (15m / 12d / 35d)
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setFormState((prev) => ({
+                    ...prev,
+                    cacheTtlMinutes: 30,
+                    monitoringRefreshSeconds: 20,
+                    examHeartbeatSeconds: 45,
+                  }))
+                }
+                className="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200 transition-colors"
+              >
+                Ujian Besar (30m / 20d / 45d)
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+              <div className="flex items-center gap-2 text-xs font-bold text-slate-800">
+                <Server className="w-4 h-4 text-indigo-600 shrink-0" />
+                <span>Masa Cache Server</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="number"
+                  min={1}
+                  max={120}
+                  value={formState.cacheTtlMinutes}
+                  onChange={(e) =>
+                    setFormState((prev) => ({
+                      ...prev,
+                      cacheTtlMinutes: Math.max(1, Math.min(120, Number(e.target.value) || 1)),
+                    }))
+                  }
+                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-xs font-bold font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+                <span className="text-xs font-semibold text-slate-500 shrink-0">Menit</span>
+              </div>
+              <p className="text-[11px] text-slate-500 leading-relaxed">
+                Default: <strong>15 menit</strong> (1–120 menit). Perubahan dari aplikasi tetap langsung tersimpan; ini hanya jeda muat ulang penuh dari Firestore.
+              </p>
+            </div>
+
+            <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+              <div className="flex items-center gap-2 text-xs font-bold text-slate-800">
+                <Activity className="w-4 h-4 text-indigo-600 shrink-0" />
+                <span>Listener / Monitoring Pengawas</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="number"
+                  min={4}
+                  max={120}
+                  value={formState.monitoringRefreshSeconds}
+                  onChange={(e) =>
+                    setFormState((prev) => ({
+                      ...prev,
+                      monitoringRefreshSeconds: Math.max(
+                        4,
+                        Math.min(120, Number(e.target.value) || 4)
+                      ),
+                    }))
+                  }
+                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-xs font-bold font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+                <span className="text-xs font-semibold text-slate-500 shrink-0">Detik</span>
+              </div>
+              <p className="text-[11px] text-slate-500 leading-relaxed">
+                Default: <strong>12 detik</strong> (4–120 detik). Mengatur seberapa sering halaman Live Monitoring memperbarui status peserta saat tab aktif.
+              </p>
+            </div>
+
+            <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+              <div className="flex items-center gap-2 text-xs font-bold text-slate-800">
+                <Timer className="w-4 h-4 text-indigo-600 shrink-0" />
+                <span>Heartbeat Penyimpanan Jawaban</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="number"
+                  min={10}
+                  max={120}
+                  value={formState.examHeartbeatSeconds}
+                  onChange={(e) =>
+                    setFormState((prev) => ({
+                      ...prev,
+                      examHeartbeatSeconds: Math.max(
+                        10,
+                        Math.min(120, Number(e.target.value) || 10)
+                      ),
+                    }))
+                  }
+                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-xs font-bold font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+                <span className="text-xs font-semibold text-slate-500 shrink-0">Detik</span>
+              </div>
+              <p className="text-[11px] text-slate-500 leading-relaxed">
+                Rekomendasi hemat kuota: <strong>30–45 detik</strong> (rentang 10–120 detik). Mengatur jeda sinkronisasi status aktif dan simpan berkala jawaban ujian.
+              </p>
             </div>
           </div>
         </div>

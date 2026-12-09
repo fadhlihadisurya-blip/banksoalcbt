@@ -6,7 +6,7 @@ import crypto from 'crypto';
 import dotenv from 'dotenv';
 import { GoogleGenAI } from '@google/genai';
 import { initializeApp } from 'firebase/app';
-import { getFirestore, doc, setDoc, getDocs, collection, deleteDoc, writeBatch } from 'firebase/firestore';
+import { getFirestore, doc, setDoc, getDocs, collection, deleteDoc, writeBatch, setLogLevel } from 'firebase/firestore';
 import firebaseConfig from './firebase-applet-config.json';
 import {
   assignMissingQuestionCodes,
@@ -24,6 +24,12 @@ import {
 import {
   DEFAULT_TEACHER_MENUS,
   normalizeTeacherMenus,
+  DEFAULT_CACHE_TTL_MINUTES,
+  DEFAULT_MONITORING_REFRESH_SECONDS,
+  DEFAULT_EXAM_HEARTBEAT_SECONDS,
+  clampCacheTtlMinutes,
+  clampMonitoringRefreshSeconds,
+  clampExamHeartbeatSeconds,
 } from './src/types/cbt';
 import {
   extractWrongQuestionDetails,
@@ -36,12 +42,22 @@ import {
 
 dotenv.config();
 
+setLogLevel('error');
 const firebaseApp = initializeApp(firebaseConfig);
 const firestoreDb = getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
 
 let lastFirestoreSyncAt = 0;
 let firestoreLoadPromise: Promise<void> | null = null;
+let firestoreReadCooldownUntil = 0;
 let pendingWrites = 0;
+const lastSessionPersistAt = new Map<string, number>();
+const lastSessionDigest = new Map<string, string>();
+let saveDatabaseTimer: ReturnType<typeof setTimeout> | null = null;
+
+function getFirestoreCacheTtlMs() {
+  const minutes = clampCacheTtlMinutes(db?.settings?.cacheTtlMinutes);
+  return process.env.VERCEL ? Math.min(minutes * 60 * 1000, 60 * 1000) : minutes * 60 * 1000;
+}
 
 function stripTaxonomyMeta(docData: any) {
   const copy = { ...docData };
@@ -52,6 +68,7 @@ function stripTaxonomyMeta(docData: any) {
 async function loadFromFirestore() {
   try {
     if (!firestoreDb) return;
+    if (Date.now() < firestoreReadCooldownUntil) return;
 
     const existingUsersById = new Map<string, any>();
     for (const u of db?.users || []) {
@@ -184,6 +201,9 @@ async function loadFromFirestore() {
         teacherMenus: normalizeTeacherMenus(sData?.teacherMenus),
         showDeleteExamAction:
           sData?.showDeleteExamAction !== undefined ? Boolean(sData.showDeleteExamAction) : true,
+        cacheTtlMinutes: clampCacheTtlMinutes(sData?.cacheTtlMinutes),
+        monitoringRefreshSeconds: clampMonitoringRefreshSeconds(sData?.monitoringRefreshSeconds),
+        examHeartbeatSeconds: clampExamHeartbeatSeconds(sData?.examHeartbeatSeconds),
       };
     } else {
       db.settings = { ...createEmptyDatabase().settings };
@@ -212,11 +232,25 @@ async function loadFromFirestore() {
     db.remedialAssignments = remObj;
 
     lastFirestoreSyncAt = Date.now();
+    firestoreReadCooldownUntil = 0;
+    saveDatabase();
     console.log(
       `[Server Firestore Sync] Dimuat dari Firestore: ${db.users.length} users, ${db.classes.length} classes, ${db.questions.length} questions, ${db.exams.length} exams.`
     );
-  } catch (err) {
-    console.warn('[Server Firestore Load Warning]:', err);
+  } catch (err: any) {
+    const msg = String(err?.message || err || '');
+    const isQuotaError =
+      err?.code === 'resource-exhausted' ||
+      msg.toLowerCase().includes('quota') ||
+      msg.toLowerCase().includes('resource-exhausted');
+    firestoreReadCooldownUntil = Date.now() + (isQuotaError ? 10 * 60 * 1000 : 60 * 1000);
+    lastFirestoreSyncAt = Date.now();
+    console.warn(
+      isQuotaError
+        ? '[Server Firestore Load Warning] Kuota baca harian Firestore habis; menggunakan cache lokal sementara hingga reset.'
+        : '[Server Firestore Load Warning]:',
+      isQuotaError ? '' : err
+    );
   }
 }
 
@@ -225,7 +259,12 @@ async function ensureFirestoreLoaded(forceRefresh = false) {
     firestoreLoadPromise = loadFromFirestore();
   }
   await firestoreLoadPromise;
-  if (forceRefresh && pendingWrites === 0 && Date.now() - lastFirestoreSyncAt > 5000) {
+  if (
+    forceRefresh &&
+    pendingWrites === 0 &&
+    Date.now() >= firestoreReadCooldownUntil &&
+    Date.now() - lastFirestoreSyncAt > getFirestoreCacheTtlMs()
+  ) {
     firestoreLoadPromise = loadFromFirestore();
     await firestoreLoadPromise;
   }
@@ -345,12 +384,49 @@ function createEmptyDatabase() {
       academicYearText: '2024/2025 Genap',
       teacherMenus: { ...DEFAULT_TEACHER_MENUS },
       showDeleteExamAction: true,
+      cacheTtlMinutes: DEFAULT_CACHE_TTL_MINUTES,
+      monitoringRefreshSeconds: DEFAULT_MONITORING_REFRESH_SECONDS,
+      examHeartbeatSeconds: DEFAULT_EXAM_HEARTBEAT_SECONDS,
     },
     activityLogs: [] as any[],
   };
 }
 
-let db: any = createEmptyDatabase();
+function loadLocalCacheDatabase() {
+  const base = createEmptyDatabase();
+  if (process.env.VERCEL) return base;
+  try {
+    if (fs.existsSync(DB_FILE)) {
+      const raw = fs.readFileSync(DB_FILE, 'utf-8');
+      if (raw && raw.trim()) {
+        const parsed = JSON.parse(raw);
+        return {
+          ...base,
+          ...parsed,
+          settings: {
+            ...base.settings,
+            ...(parsed?.settings || {}),
+            teacherMenus: normalizeTeacherMenus(parsed?.settings?.teacherMenus),
+            showDeleteExamAction:
+              parsed?.settings?.showDeleteExamAction !== undefined
+                ? Boolean(parsed.settings.showDeleteExamAction)
+                : true,
+            cacheTtlMinutes: clampCacheTtlMinutes(parsed?.settings?.cacheTtlMinutes),
+            monitoringRefreshSeconds: clampMonitoringRefreshSeconds(
+              parsed?.settings?.monitoringRefreshSeconds
+            ),
+            examHeartbeatSeconds: clampExamHeartbeatSeconds(parsed?.settings?.examHeartbeatSeconds),
+          },
+        };
+      }
+    }
+  } catch (err) {
+    console.warn('Local cache load skipped:', err);
+  }
+  return base;
+}
+
+let db: any = loadLocalCacheDatabase();
 
 function saveDatabase() {
   if (process.env.VERCEL) return;
@@ -362,6 +438,15 @@ function saveDatabase() {
   } catch (err) {
     console.warn('Local cache write skipped:', err);
   }
+}
+
+function scheduleSaveDatabase(delayMs = 5000) {
+  if (process.env.VERCEL) return;
+  if (saveDatabaseTimer) return;
+  saveDatabaseTimer = setTimeout(() => {
+    saveDatabaseTimer = null;
+    saveDatabase();
+  }, delayMs);
 }
 
 // -------------------------------------------------------------
@@ -591,10 +676,14 @@ app.post('/api/auth/login', async (req, res) => {
     user.plainPassword = cleanPassword;
   }
 
-  // Update last login
+  // Update last login (persist only changed fields to save write units)
   user.lastLogin = new Date().toISOString();
   saveDatabase();
-  await persistDocToFirestore('users', user.id, user);
+  await persistDocToFirestore('users', user.id, {
+    lastLogin: user.lastLogin,
+    passwordHash: user.passwordHash,
+    ...(user.plainPassword ? { plainPassword: user.plainPassword } : {}),
+  });
 
   if (user.role === 'teacher' || user.role === 'admin') {
     const roleLabel = user.role === 'admin' ? 'Admin' : 'Guru';
@@ -1078,6 +1167,9 @@ app.get('/api/settings', (req, res) => {
       teacherMenus: normalizeTeacherMenus(db.settings.teacherMenus),
       showDeleteExamAction:
         db.settings.showDeleteExamAction !== undefined ? Boolean(db.settings.showDeleteExamAction) : true,
+      cacheTtlMinutes: clampCacheTtlMinutes(db.settings.cacheTtlMinutes),
+      monitoringRefreshSeconds: clampMonitoringRefreshSeconds(db.settings.monitoringRefreshSeconds),
+      examHeartbeatSeconds: clampExamHeartbeatSeconds(db.settings.examHeartbeatSeconds),
     },
   });
 });
@@ -1091,6 +1183,9 @@ app.put('/api/settings', async (req, res) => {
     academicYearText,
     teacherMenus,
     showDeleteExamAction,
+    cacheTtlMinutes,
+    monitoringRefreshSeconds,
+    examHeartbeatSeconds,
   } = req.body;
   if (!db.settings) {
     db.settings = { ...createEmptyDatabase().settings };
@@ -1102,6 +1197,13 @@ app.put('/api/settings', async (req, res) => {
   if (appSubtitle !== undefined) db.settings.appSubtitle = String(appSubtitle).trim();
   if (academicYearText !== undefined) db.settings.academicYearText = String(academicYearText).trim();
   if (showDeleteExamAction !== undefined) db.settings.showDeleteExamAction = Boolean(showDeleteExamAction);
+  if (cacheTtlMinutes !== undefined) db.settings.cacheTtlMinutes = clampCacheTtlMinutes(cacheTtlMinutes);
+  if (monitoringRefreshSeconds !== undefined) {
+    db.settings.monitoringRefreshSeconds = clampMonitoringRefreshSeconds(monitoringRefreshSeconds);
+  }
+  if (examHeartbeatSeconds !== undefined) {
+    db.settings.examHeartbeatSeconds = clampExamHeartbeatSeconds(examHeartbeatSeconds);
+  }
   if (teacherMenus !== undefined && typeof teacherMenus === 'object') {
     db.settings.teacherMenus = normalizeTeacherMenus({
       ...(db.settings.teacherMenus || {}),
@@ -2390,8 +2492,32 @@ app.post('/api/exams/:id/autosave', async (req, res) => {
   if (typeof remainingSeconds === 'number') session.remainingSeconds = remainingSeconds;
 
   session.lastHeartbeat = new Date().toISOString();
-  saveDatabase();
-  await persistDocToFirestore('exam_sessions', sessionKey, session);
+  scheduleSaveDatabase();
+
+  const digest = JSON.stringify({
+    a: session.answers || {},
+    f: session.doubtfulFlags || {},
+  });
+  const nowMs = Date.now();
+  const prevDigest = lastSessionDigest.get(sessionKey);
+  const prevPersistAt = lastSessionPersistAt.get(sessionKey) || 0;
+  const heartbeatPersistMs = Math.max(
+    (clampExamHeartbeatSeconds(db?.settings?.examHeartbeatSeconds) - 2) * 1000,
+    8000
+  );
+  const shouldPersistToFirestore = digest !== prevDigest || nowMs - prevPersistAt >= heartbeatPersistMs;
+
+  if (shouldPersistToFirestore) {
+    lastSessionDigest.set(sessionKey, digest);
+    lastSessionPersistAt.set(sessionKey, nowMs);
+    await persistDocToFirestore('exam_sessions', sessionKey, {
+      answers: session.answers || {},
+      doubtfulFlags: session.doubtfulFlags || {},
+      currentQuestionIndex: session.currentQuestionIndex || 0,
+      remainingSeconds: session.remainingSeconds,
+      lastHeartbeat: session.lastHeartbeat,
+    });
+  }
 
   res.json({
     success: true,
@@ -2779,10 +2905,12 @@ app.get('/api/exams/:id/monitoring', (req, res) => {
       violationCount = session.violationCount || 0;
       violations = session.violations || [];
 
-      // Check disconnected: if no heartbeat in last 60 seconds and was in_progress
+      // Check disconnected: dynamically scale with configured exam heartbeat interval
+      const disconnectedThresholdMs =
+        Math.max(clampExamHeartbeatSeconds(db?.settings?.examHeartbeatSeconds) * 2 + 25, 95) * 1000;
       if (status === 'in_progress' && session.lastHeartbeat) {
         const diff = now - new Date(session.lastHeartbeat).getTime();
-        if (diff > 60000) {
+        if (diff > disconnectedThresholdMs) {
           status = 'disconnected';
         }
       }
