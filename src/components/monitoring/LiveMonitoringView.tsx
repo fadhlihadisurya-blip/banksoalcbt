@@ -16,8 +16,11 @@ import {
   KeyRound,
   ShieldAlert,
   MoreVertical,
+  Plus,
+  Minus,
   PlusCircle,
   RotateCcw,
+  StopCircle,
   User,
   X,
 } from 'lucide-react';
@@ -44,11 +47,29 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({
   const [selectedStudent, setSelectedStudent] = useState<MonitoringStudent | null>(null);
   const [isManaging, setIsManaging] = useState(false);
   const [isTogglingLiveScore, setIsTogglingLiveScore] = useState(false);
+  const [customMinutesInput, setCustomMinutesInput] = useState<string>('');
+  const [confirmActionModal, setConfirmActionModal] = useState<{
+    type: 'FORCE_SUBMIT' | 'RESET_SESSION';
+    student: MonitoringStudent;
+  } | null>(null);
+  const [actionNotice, setActionNotice] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
   const selectedStudentIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     selectedStudentIdRef.current = selectedStudent?.studentId || null;
   }, [selectedStudent]);
+
+  useEffect(() => {
+    if (selectedStudent) {
+      setCustomMinutesInput(String(Math.max(0, Math.ceil((selectedStudent.remainingSeconds || 0) / 60))));
+    } else {
+      setCustomMinutesInput('');
+      setConfirmActionModal(null);
+    }
+  }, [selectedStudent?.studentId]);
 
   useEffect(() => {
     loadExamsList();
@@ -146,33 +167,59 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({
     }
   };
 
-  const handleAddTime = async (studentId: string, minutes: number) => {
+  const showNotice = (type: 'success' | 'error', text: string) => {
+    setActionNotice({ type, text });
+    setTimeout(() => {
+      setActionNotice((prev) => (prev?.text === text ? null : prev));
+    }, 4500);
+  };
+
+  const handleAdjustTime = async (
+    studentId: string,
+    action: 'ADD_TIME' | 'SUBTRACT_TIME' | 'SET_TIME',
+    minutes: number
+  ) => {
     if (!currentExamId) return;
+    if (!Number.isFinite(minutes) || minutes < 0) {
+      showNotice('error', 'Masukkan nilai menit yang valid (minimal 0).');
+      return;
+    }
     setIsManaging(true);
     try {
-      await api.manageStudentSession(currentExamId, studentId, 'ADD_TIME', minutes);
-      fetchMonitoring();
-      alert(`Berhasil menambahkan waktu ${minutes} menit untuk siswa.`);
+      const res = await api.manageStudentSession(currentExamId, studentId, action, minutes);
+      if (typeof res?.remainingSeconds === 'number') {
+        const nextSecs = res.remainingSeconds;
+        setSelectedStudent((prev) => (prev ? { ...prev, remainingSeconds: nextSecs } : prev));
+        setCustomMinutesInput(String(Math.max(0, Math.ceil(nextSecs / 60))));
+      }
+      await fetchMonitoring();
+      showNotice('success', res.message || 'Sisa waktu ujian berhasil diperbarui.');
     } catch (err: any) {
-      alert(err.message || 'Gagal menambahkan waktu.');
+      showNotice('error', err.message || 'Gagal mengatur sisa waktu ujian.');
     } finally {
       setIsManaging(false);
     }
   };
 
-  const handleResetSession = async (studentId: string) => {
-    if (!confirm('Apakah Anda yakin ingin mereset sesi siswa ini? Siswa dapat mengulang kembali ujian dari awal.')) {
-      return;
-    }
-    if (!currentExamId) return;
+  const handleExecuteConfirmedAction = async () => {
+    if (!currentExamId || !confirmActionModal) return;
+    const { type, student } = confirmActionModal;
     setIsManaging(true);
     try {
-      await api.manageStudentSession(currentExamId, studentId, 'RESET_SESSION');
-      fetchMonitoring();
+      const res = await api.manageStudentSession(currentExamId, student.studentId, type);
+      setConfirmActionModal(null);
       setSelectedStudent(null);
-      alert('Sesi siswa berhasil direset.');
+      await fetchMonitoring();
+      showNotice(
+        'success',
+        res.message ||
+          (type === 'FORCE_SUBMIT'
+            ? 'Ujian siswa berhasil diakhiri paksa.'
+            : 'Sesi siswa berhasil direset.')
+      );
     } catch (err: any) {
-      alert(err.message || 'Gagal mereset sesi.');
+      setConfirmActionModal(null);
+      showNotice('error', err.message || 'Gagal menjalankan tindakan pengawas.');
     } finally {
       setIsManaging(false);
     }
@@ -279,6 +326,26 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Action Notification Banner */}
+      {actionNotice && (
+        <div
+          className={`p-3.5 rounded-xl border text-xs font-semibold flex items-center justify-between ${
+            actionNotice.type === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+              : 'bg-rose-50 border-rose-200 text-rose-800'
+          }`}
+        >
+          <span>{actionNotice.text}</span>
+          <button
+            type="button"
+            onClick={() => setActionNotice(null)}
+            className="p-0.5 rounded hover:bg-black/5"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* Summary KPI Strip */}
       {monitoringData && (
@@ -624,33 +691,204 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({
               </div>
 
               {/* Proctor emergency actions */}
-              <div className="pt-2 border-t border-slate-200 space-y-2">
-                <span className="font-bold text-slate-900 block">Intervensi Pengawas:</span>
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={() => handleAddTime(selectedStudent.studentId, 10)}
-                    disabled={isManaging}
-                    className="flex-1 py-2 px-3 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-lg font-semibold text-xs border border-indigo-200 transition-colors"
-                  >
-                    +10 Menit Waktu
-                  </button>
-                  <button
-                    onClick={() => handleAddTime(selectedStudent.studentId, 15)}
-                    disabled={isManaging}
-                    className="flex-1 py-2 px-3 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-lg font-semibold text-xs border border-indigo-200 transition-colors"
-                  >
-                    +15 Menit Waktu
-                  </button>
-                  <button
-                    onClick={() => handleResetSession(selectedStudent.studentId)}
-                    disabled={isManaging}
-                    className="py-2 px-3 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded-lg font-semibold text-xs border border-rose-200 transition-colors"
-                    title="Gunakan jika komputer siswa mati mendadak"
-                  >
-                    Reset Sesi
-                  </button>
+              <div className="pt-3 border-t border-slate-200 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-slate-900">Intervensi Pengawas:</span>
+                  {selectedStudent.hasFinished && (
+                    <span className="text-[11px] font-medium text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
+                      Ujian Selesai — Reset Sesi tetap tersedia untuk mengulang
+                    </span>
+                  )}
+                </div>
+
+                {/* Single compact row: -5m, +5m, minutes input, Terapkan, then icon-only Force Finish & Reset Session */}
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2">
+                  <span className="text-[11px] font-semibold text-slate-600 block">
+                    Atur Sisa Waktu (Menit) & Tindakan Sesi:
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleAdjustTime(selectedStudent.studentId, 'SUBTRACT_TIME', 5)}
+                      disabled={
+                        isManaging ||
+                        selectedStudent.hasFinished ||
+                        selectedStudent.status === 'not_started'
+                      }
+                      title="Kurangi 5 Menit"
+                      aria-label="Kurangi 5 Menit"
+                      className="inline-flex items-center gap-0.5 px-2 py-2 bg-white hover:bg-rose-50 text-rose-700 rounded-lg font-bold text-xs border border-slate-300 hover:border-rose-300 transition-colors disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
+                    >
+                      <Minus className="w-3.5 h-3.5" />
+                      <span>5m</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleAdjustTime(selectedStudent.studentId, 'ADD_TIME', 5)}
+                      disabled={
+                        isManaging ||
+                        selectedStudent.hasFinished ||
+                        selectedStudent.status === 'not_started'
+                      }
+                      title="Tambah 5 Menit"
+                      aria-label="Tambah 5 Menit"
+                      className="inline-flex items-center gap-0.5 px-2 py-2 bg-white hover:bg-indigo-50 text-indigo-700 rounded-lg font-bold text-xs border border-slate-300 hover:border-indigo-300 transition-colors disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>5m</span>
+                    </button>
+
+                    <div className="relative flex-1 min-w-[78px]">
+                      <input
+                        type="number"
+                        min={0}
+                        max={600}
+                        value={customMinutesInput}
+                        onChange={(e) => setCustomMinutesInput(e.target.value)}
+                        disabled={
+                          isManaging ||
+                          selectedStudent.hasFinished ||
+                          selectedStudent.status === 'not_started'
+                        }
+                        placeholder="Menit"
+                        className="w-full px-2.5 py-2 pr-9 bg-white border border-slate-300 rounded-lg text-xs font-bold font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:bg-slate-100 disabled:text-slate-400"
+                      />
+                      <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] font-semibold text-slate-400 pointer-events-none">
+                        mnt
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleAdjustTime(
+                          selectedStudent.studentId,
+                          'SET_TIME',
+                          Number(customMinutesInput)
+                        )
+                      }
+                      disabled={
+                        isManaging ||
+                        selectedStudent.hasFinished ||
+                        selectedStudent.status === 'not_started' ||
+                        customMinutesInput.trim() === ''
+                      }
+                      className="px-2.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-semibold text-xs transition-colors disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
+                    >
+                      Terapkan
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setConfirmActionModal({
+                          type: 'FORCE_SUBMIT',
+                          student: selectedStudent,
+                        })
+                      }
+                      disabled={
+                        isManaging ||
+                        selectedStudent.hasFinished ||
+                        selectedStudent.status === 'not_started'
+                      }
+                      title="Paksa Akhiri Ujian"
+                      aria-label="Paksa Akhiri Ujian"
+                      className="p-2 bg-amber-50 hover:bg-amber-100 text-amber-800 rounded-lg border border-amber-200 transition-colors disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
+                    >
+                      <StopCircle className="w-4 h-4" />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setConfirmActionModal({
+                          type: 'RESET_SESSION',
+                          student: selectedStudent,
+                        })
+                      }
+                      disabled={isManaging || selectedStudent.status === 'not_started'}
+                      title="Reset Sesi (Ulang Ujian)"
+                      aria-label="Reset Sesi"
+                      className="p-2 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded-lg border border-rose-200 transition-colors disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
+                    >
+                      <RotateCcw className="w-4 h-4" />
+                    </button>
+                  </div>
                 </div>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirmation Modal for Force Finish / Reset Session */}
+      {confirmActionModal && (
+        <div className="fixed inset-0 z-[60] bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4">
+            <div className="flex items-start gap-3">
+              <div
+                className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                  confirmActionModal.type === 'FORCE_SUBMIT'
+                    ? 'bg-amber-100 text-amber-700'
+                    : 'bg-rose-100 text-rose-700'
+                }`}
+              >
+                {confirmActionModal.type === 'FORCE_SUBMIT' ? (
+                  <StopCircle className="w-5 h-5" />
+                ) : (
+                  <RotateCcw className="w-5 h-5" />
+                )}
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-sm font-bold text-slate-900">
+                  {confirmActionModal.type === 'FORCE_SUBMIT'
+                    ? 'Konfirmasi Paksa Akhiri Ujian'
+                    : 'Konfirmasi Reset Sesi Ujian'}
+                </h3>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  {confirmActionModal.type === 'FORCE_SUBMIT' ? (
+                    <>
+                      Apakah Anda yakin ingin memaksa mengakhiri ujian untuk{' '}
+                      <strong>{confirmActionModal.student.name}</strong>? Seluruh jawaban yang sudah
+                      tersimpan akan langsung dinilai dan sesi ujian ditutup.
+                    </>
+                  ) : (
+                    <>
+                      Apakah Anda yakin ingin mereset sesi ujian untuk{' '}
+                      <strong>{confirmActionModal.student.name}</strong>? Data sesi, jawaban, dan
+                      nilai pada ujian ini akan dihapus agar siswa dapat mengulang ujian dari awal.
+                    </>
+                  )}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                disabled={isManaging}
+                onClick={() => setConfirmActionModal(null)}
+                className="px-4 py-2 rounded-lg text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 transition-colors disabled:opacity-50"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={isManaging}
+                onClick={handleExecuteConfirmedAction}
+                className={`px-4 py-2 rounded-lg text-xs font-bold text-white transition-colors disabled:opacity-50 ${
+                  confirmActionModal.type === 'FORCE_SUBMIT'
+                    ? 'bg-amber-600 hover:bg-amber-700'
+                    : 'bg-rose-600 hover:bg-rose-700'
+                }`}
+              >
+                {isManaging
+                  ? 'Memproses...'
+                  : confirmActionModal.type === 'FORCE_SUBMIT'
+                  ? 'Ya, Paksa Akhiri Ujian'
+                  : 'Ya, Reset Sesi'}
+              </button>
             </div>
           </div>
         </div>

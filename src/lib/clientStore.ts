@@ -474,7 +474,7 @@ export const clientStore = {
         examId,
         body?.studentId,
         body?.action,
-        body?.additionalMinutes
+        body?.additionalMinutes ?? body?.targetMinutes
       );
       if (fsRes) return fsRes as unknown as T;
     }

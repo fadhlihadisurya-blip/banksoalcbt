@@ -99,6 +99,7 @@ export const ExamTakingView: React.FC<ExamTakingViewProps> = ({
   const doubtfulFlagsRef = useRef(doubtfulFlags);
   const currentIndexRef = useRef(currentIndex);
   const saveDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const timeAdjustedAtRef = useRef<string | undefined>((initialSession as any)?.timeAdjustedAt);
 
   useEffect(() => {
     remainingSecondsRef.current = remainingSeconds;
@@ -268,14 +269,33 @@ export const ExamTakingView: React.FC<ExamTakingViewProps> = ({
     if (!user?.id) return;
     setAutosaveStatus('saving');
     try {
-      await api.autosaveExam(examId, user.id, {
+      const res = await api.autosaveExam(examId, user.id, {
         answers: answersRef.current,
         doubtfulFlags: doubtfulFlagsRef.current,
         currentQuestionIndex: currentIndexRef.current,
         remainingSeconds: remainingSecondsRef.current,
+        knownTimeAdjustedAt: timeAdjustedAtRef.current,
       });
+      if (
+        typeof res?.syncedRemainingSeconds === 'number' &&
+        res.timeAdjustedAt &&
+        res.timeAdjustedAt !== timeAdjustedAtRef.current
+      ) {
+        timeAdjustedAtRef.current = res.timeAdjustedAt;
+        remainingSecondsRef.current = res.syncedRemainingSeconds;
+        setRemainingSeconds(res.syncedRemainingSeconds);
+      }
       incrementStudentSave(user.id);
-    } catch (err) {
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      if (msg.includes('sudah diserahkan')) {
+        onFinish();
+        return;
+      }
+      if (msg.includes('tidak aktif') && onExit) {
+        onExit();
+        return;
+      }
       console.error('Autosave error:', err);
     } finally {
       setAutosaveStatus('saved');

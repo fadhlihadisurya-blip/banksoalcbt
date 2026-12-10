@@ -378,9 +378,16 @@ export const api = {
       doubtfulFlags?: Record<string, boolean>;
       currentQuestionIndex?: number;
       remainingSeconds?: number;
+      knownTimeAdjustedAt?: string;
     }
   ) =>
-    request<{ success: boolean; savedAt: string; answeredCount: number }>(`/exams/${examId}/autosave`, {
+    request<{
+      success: boolean;
+      savedAt: string;
+      answeredCount: number;
+      syncedRemainingSeconds?: number;
+      timeAdjustedAt?: string;
+    }>(`/exams/${examId}/autosave`, {
       method: 'POST',
       body: JSON.stringify({ studentId, ...payload }),
     }),
@@ -407,11 +414,24 @@ export const api = {
       body: JSON.stringify(typeof showLiveScore === 'boolean' ? { showLiveScore } : {}),
     }),
 
-  manageStudentSession: (examId: string, studentId: string, action: 'ADD_TIME' | 'RESET_SESSION', additionalMinutes?: number) =>
-    request<{ success: boolean; message: string }>(`/exams/${examId}/manage-student`, {
-      method: 'POST',
-      body: JSON.stringify({ studentId, action, additionalMinutes }),
-    }),
+  manageStudentSession: (
+    examId: string,
+    studentId: string,
+    action: 'ADD_TIME' | 'SUBTRACT_TIME' | 'SET_TIME' | 'FORCE_SUBMIT' | 'RESET_SESSION',
+    minutes?: number
+  ) =>
+    request<{ success: boolean; message: string; remainingSeconds?: number; result?: any }>(
+      `/exams/${examId}/manage-student`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          studentId,
+          action,
+          additionalMinutes: minutes,
+          targetMinutes: minutes,
+        }),
+      }
+    ),
 
   // Results & AI Analytics
   getExamResults: (examId: string) =>

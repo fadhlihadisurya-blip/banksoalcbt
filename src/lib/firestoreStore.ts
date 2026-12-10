@@ -1556,6 +1556,7 @@ export const firestoreStore = {
       doubtfulFlags?: Record<string, boolean>;
       currentQuestionIndex?: number;
       remainingSeconds?: number;
+      knownTimeAdjustedAt?: string;
     }
   ) => {
     const sessionKey = `${examId}_${studentId}`;
@@ -1575,8 +1576,10 @@ export const firestoreStore = {
         typeof payload.currentQuestionIndex === 'number'
           ? payload.currentQuestionIndex
           : session.currentQuestionIndex || 0;
+      const hasNewerServerTimeAdjustment =
+        Boolean(session.timeAdjustedAt) && session.timeAdjustedAt !== payload.knownTimeAdjustedAt;
       const nextRemaining =
-        typeof payload.remainingSeconds === 'number'
+        !hasNewerServerTimeAdjustment && typeof payload.remainingSeconds === 'number'
           ? payload.remainingSeconds
           : session.remainingSeconds;
       const lastHeartbeat = new Date().toISOString();
@@ -1600,7 +1603,17 @@ export const firestoreStore = {
         (v: any) => v !== undefined && v !== null && v !== '' && !(Array.isArray(v) && v.length === 0)
       ).length;
 
-      return { success: true, savedAt: lastHeartbeat, answeredCount };
+      return {
+        success: true,
+        savedAt: lastHeartbeat,
+        answeredCount,
+        ...(hasNewerServerTimeAdjustment
+          ? {
+              syncedRemainingSeconds: session.remainingSeconds,
+              timeAdjustedAt: session.timeAdjustedAt,
+            }
+          : {}),
+      };
     } catch (error) {
       if (error instanceof DomainValidationError) throw error;
       handleFirestoreError(error, OperationType.UPDATE, path);
@@ -2092,30 +2105,82 @@ export const firestoreStore = {
   manageStudentSession: async (
     examId: string,
     studentId: string,
-    action: 'ADD_TIME' | 'RESET_SESSION',
-    additionalMinutes?: number
+    action: 'ADD_TIME' | 'SUBTRACT_TIME' | 'SET_TIME' | 'FORCE_SUBMIT' | 'RESET_SESSION',
+    minutes?: number
   ) => {
     const sessionKey = `${examId}_${studentId}`;
     const sessionPath = `exam_sessions/${sessionKey}`;
     try {
-      if (action === 'ADD_TIME') {
+      if (action === 'ADD_TIME' || action === 'SUBTRACT_TIME') {
         const ref = doc(db, 'exam_sessions', sessionKey);
         const snap = await getDoc(ref);
-        if (!snap.exists()) throw new Error('Sesi siswa tidak ditemukan.');
-        const current = Number(snap.data()?.remainingSeconds) || 0;
-        const added = (Number(additionalMinutes) || 10) * 60;
-        await updateDoc(ref, { remainingSeconds: current + added });
-        return { success: true, message: `Berhasil menambahkan waktu ${additionalMinutes || 10} menit.` };
+        if (!snap.exists()) throw new DomainValidationError('Sesi siswa belum dimulai atau tidak ditemukan.');
+        const data = snap.data() as any;
+        if (data?.status === 'completed') {
+          throw new DomainValidationError('Ujian sudah selesai. Gunakan Reset Sesi jika ingin mengulang.');
+        }
+        const current = Number(data?.remainingSeconds) || 0;
+        const deltaMinutes =
+          action === 'SUBTRACT_TIME'
+            ? -Math.abs(Number(minutes) || 5)
+            : Number(minutes) || 5;
+        const nextRemaining = Math.max(0, current + Math.round(deltaMinutes * 60));
+        const timeAdjustedAt = new Date().toISOString();
+        await updateDoc(ref, { remainingSeconds: nextRemaining, timeAdjustedAt });
+        const absMinutes = Math.abs(deltaMinutes);
+        return {
+          success: true,
+          remainingSeconds: nextRemaining,
+          message:
+            deltaMinutes >= 0
+              ? `Berhasil menambahkan waktu ${absMinutes} menit.`
+              : `Berhasil mengurangi waktu ${absMinutes} menit.`,
+        };
+      }
+      if (action === 'SET_TIME') {
+        const ref = doc(db, 'exam_sessions', sessionKey);
+        const snap = await getDoc(ref);
+        if (!snap.exists()) throw new DomainValidationError('Sesi siswa belum dimulai atau tidak ditemukan.');
+        const data = snap.data() as any;
+        if (data?.status === 'completed') {
+          throw new DomainValidationError('Ujian sudah selesai. Gunakan Reset Sesi jika ingin mengulang.');
+        }
+        const mins = Number(minutes);
+        if (!Number.isFinite(mins) || mins < 0) {
+          throw new DomainValidationError('Masukkan sisa waktu ujian (menit) yang valid.');
+        }
+        const nextRemaining = Math.max(0, Math.round(mins * 60));
+        const timeAdjustedAt = new Date().toISOString();
+        await updateDoc(ref, { remainingSeconds: nextRemaining, timeAdjustedAt });
+        return {
+          success: true,
+          remainingSeconds: nextRemaining,
+          message: `Sisa waktu ujian siswa diatur menjadi ${Math.round(mins * 10) / 10} menit.`,
+        };
+      }
+      if (action === 'FORCE_SUBMIT') {
+        const res = await firestoreStore.submitExam(examId, studentId);
+        return {
+          success: true,
+          result: res?.result,
+          message: 'Ujian siswa berhasil diakhiri paksa dan jawaban telah dinilai.',
+        };
       }
       if (action === 'RESET_SESSION') {
         await Promise.all([
           deleteDoc(doc(db, 'exam_sessions', sessionKey)),
           deleteDoc(doc(db, 'exam_results', sessionKey)),
+          deleteDoc(doc(db, 'exam_sessions', `rem_${sessionKey}`)),
+          deleteDoc(doc(db, 'remedial_assignments', sessionKey)),
         ]);
-        return { success: true, message: 'Sesi siswa berhasil direset. Siswa dapat memulai ulang.' };
+        return {
+          success: true,
+          message: 'Sesi & hasil ujian siswa berhasil direset. Siswa dapat mengulang ujian dari awal.',
+        };
       }
-      throw new Error('Aksi tidak valid.');
+      throw new DomainValidationError('Aksi tidak valid.');
     } catch (error) {
+      if (error instanceof DomainValidationError) throw error;
       handleFirestoreError(error, OperationType.WRITE, sessionPath);
     }
   },

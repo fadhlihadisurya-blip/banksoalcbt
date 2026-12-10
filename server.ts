@@ -2473,7 +2473,14 @@ app.post('/api/exams/:id/start', async (req, res) => {
 // Periodic autosave & heartbeat endpoint
 app.post('/api/exams/:id/autosave', async (req, res) => {
   const { id: examId } = req.params;
-  const { studentId, answers, doubtfulFlags, currentQuestionIndex, remainingSeconds } = req.body;
+  const {
+    studentId,
+    answers,
+    doubtfulFlags,
+    currentQuestionIndex,
+    remainingSeconds,
+    knownTimeAdjustedAt,
+  } = req.body;
 
   const sessionKey = `${examId}_${studentId}`;
   const session = db.examSessions[sessionKey];
@@ -2489,7 +2496,13 @@ app.post('/api/exams/:id/autosave', async (req, res) => {
   if (answers) session.answers = { ...session.answers, ...answers };
   if (doubtfulFlags) session.doubtfulFlags = { ...session.doubtfulFlags, ...doubtfulFlags };
   if (typeof currentQuestionIndex === 'number') session.currentQuestionIndex = currentQuestionIndex;
-  if (typeof remainingSeconds === 'number') session.remainingSeconds = remainingSeconds;
+
+  const hasNewerServerTimeAdjustment =
+    Boolean(session.timeAdjustedAt) && session.timeAdjustedAt !== knownTimeAdjustedAt;
+
+  if (!hasNewerServerTimeAdjustment && typeof remainingSeconds === 'number') {
+    session.remainingSeconds = remainingSeconds;
+  }
 
   session.lastHeartbeat = new Date().toISOString();
   scheduleSaveDatabase();
@@ -2525,6 +2538,12 @@ app.post('/api/exams/:id/autosave', async (req, res) => {
     answeredCount: Object.values(session.answers || {}).filter(
       (v: any) => v !== undefined && v !== null && v !== '' && !(Array.isArray(v) && v.length === 0)
     ).length,
+    ...(hasNewerServerTimeAdjustment
+      ? {
+          syncedRemainingSeconds: session.remainingSeconds,
+          timeAdjustedAt: session.timeAdjustedAt,
+        }
+      : {}),
   });
 });
 
@@ -2565,6 +2584,210 @@ app.post('/api/exams/:id/violation', async (req, res) => {
     entry: violationEntry,
   });
 });
+
+async function finalizeAndGradeExamSession(
+  examId: string,
+  studentId: string,
+  overrideAnswers?: Record<string, any>
+) {
+  const sessionKey = `${examId}_${studentId}`;
+  const session = db.examSessions[sessionKey];
+  const exam = db.exams.find((e: any) => e.id === examId);
+
+  if (!exam || !session) {
+    return { error: 'Data ujian atau sesi tidak ditemukan.', status: 404 as const };
+  }
+
+  if (overrideAnswers) session.answers = { ...session.answers, ...overrideAnswers };
+  session.status = 'completed';
+  session.completedAt = new Date().toISOString();
+
+  let pkg = db.examPackages[sessionKey];
+  if (!pkg && Array.isArray(session.questionIds) && session.questionIds.length > 0) {
+    const qMap = new Map<string, any>((db.questions || []).map((mq: any) => [mq.id, mq]));
+    const recoveredQuestions = session.questionIds
+      .map((qid: string, idx: number) => {
+        const q = qMap.get(qid);
+        if (!q) return null;
+        return {
+          number: idx + 1,
+          id: q.id,
+          code: q.code || '',
+          cognitiveLevel: q.cognitiveLevel || 'MOTS',
+        };
+      })
+      .filter(Boolean);
+    if (recoveredQuestions.length > 0) {
+      pkg = {
+        examId,
+        studentId,
+        createdAt: session.startedAt || new Date().toISOString(),
+        totalQuestions: recoveredQuestions.length,
+        questions: recoveredQuestions,
+      };
+      db.examPackages[sessionKey] = pkg;
+    }
+  }
+  const questionsInPkg = pkg ? pkg.questions : [];
+
+  let totalPointsEarned = 0;
+  let maxPossiblePoints = 0;
+  let correctCount = 0;
+  let wrongCount = 0;
+  let emptyCount = 0;
+
+  const breakdownByCognitive: Record<string, { total: number; correct: number }> = {
+    LOTS: { total: 0, correct: 0 },
+    MOTS: { total: 0, correct: 0 },
+    HOTS: { total: 0, correct: 0 },
+  };
+
+  const useMinusSystem = Boolean(exam.scoringConfig?.useMinusSystem);
+  const minusValue = useMinusSystem ? Math.abs(Number(exam.scoringConfig?.minusValue) || 0) : 0;
+  const pgKompleksMode = exam.scoringConfig?.pgKompleksMode === 'exact' ? 'exact' : 'partial';
+
+  const questionDetails = questionsInPkg.map((q: any) => {
+    const master = db.questions.find((mq: any) => mq.id === q.id);
+    const studentAns = session.answers?.[q.id];
+    const cogLevel = master?.cognitiveLevel || q.cognitiveLevel || 'MOTS';
+    const configuredWeight = exam.scoringConfig?.weights?.[cogLevel];
+    const points =
+      typeof configuredWeight === 'number' && !Number.isNaN(configuredWeight) && configuredWeight >= 0
+        ? configuredWeight
+        : (master?.points || 10);
+    maxPossiblePoints += points;
+
+    if (!breakdownByCognitive[cogLevel]) {
+      breakdownByCognitive[cogLevel] = { total: 0, correct: 0 };
+    }
+    breakdownByCognitive[cogLevel].total += 1;
+
+    let isCorrect = false;
+    let scoreEarned = 0;
+    let pendingManualGrade = false;
+
+    const isUnanswered =
+      studentAns === undefined ||
+      studentAns === null ||
+      studentAns === '' ||
+      (Array.isArray(studentAns) && studentAns.length === 0);
+
+    if (isUnanswered) {
+      emptyCount++;
+    } else if (master?.type === 'pg') {
+      if (String(studentAns).trim().toUpperCase() === String(master.correctAnswer).trim().toUpperCase()) {
+        isCorrect = true;
+        scoreEarned = points;
+        correctCount++;
+        breakdownByCognitive[cogLevel].correct += 1;
+      } else {
+        wrongCount++;
+        if (useMinusSystem) scoreEarned = -minusValue;
+      }
+    } else if (master?.type === 'pg_kompleks') {
+      const correctArr = Array.isArray(master.correctAnswer)
+        ? Array.from(new Set(master.correctAnswer.map(String))).sort()
+        : [];
+      const studentArr = Array.isArray(studentAns)
+        ? Array.from(new Set(studentAns.map(String))).sort()
+        : [];
+
+      if (correctArr.length > 0 && JSON.stringify(correctArr) === JSON.stringify(studentArr)) {
+        isCorrect = true;
+        scoreEarned = points;
+        correctCount++;
+        breakdownByCognitive[cogLevel].correct += 1;
+      } else {
+        wrongCount++;
+        if (pgKompleksMode === 'exact') {
+          scoreEarned = useMinusSystem ? -minusValue : 0;
+        } else if (correctArr.length > 0) {
+          const matches = studentArr.filter((item: string) => correctArr.includes(item)).length;
+          const wrongSelected = studentArr.length - matches;
+          const partialPoints = matches > 0 ? (matches / correctArr.length) * points : 0;
+          const penalty = useMinusSystem ? wrongSelected * minusValue : 0;
+          scoreEarned = Number((partialPoints - penalty).toFixed(4));
+        }
+      }
+    } else if (master?.type === 'benar_salah') {
+      if (String(studentAns) === String(master.correctAnswer)) {
+        isCorrect = true;
+        scoreEarned = points;
+        correctCount++;
+        breakdownByCognitive[cogLevel].correct += 1;
+      } else {
+        wrongCount++;
+        if (useMinusSystem) scoreEarned = -minusValue;
+      }
+    } else if (master?.type === 'esai') {
+      pendingManualGrade = true;
+      scoreEarned = Math.round(points * 0.8);
+      totalPointsEarned += scoreEarned;
+    }
+
+    if (!pendingManualGrade) {
+      totalPointsEarned += scoreEarned;
+    }
+
+    return {
+      questionId: q.id,
+      questionCode: master?.code || q.code || '',
+      number: q.number,
+      cognitiveLevel: cogLevel,
+      subchapterId: master?.subchapterId ?? null,
+      competencyId: master?.competencyId ?? null,
+      studentAnswer: studentAns ?? null,
+      isCorrect,
+      scoreEarned,
+      maxPoints: points,
+      pendingManualGrade,
+    };
+  });
+
+  const finalScore =
+    maxPossiblePoints > 0
+      ? Math.round((totalPointsEarned / maxPossiblePoints) * (exam.maxScore || 100))
+      : 0;
+  const isPassed = finalScore >= (exam.kktpScore || 75);
+
+  const result = {
+    id: `res-${Date.now()}`,
+    examId,
+    studentId,
+    studentName: session.studentName || '',
+    studentNis: session.studentNis || '',
+    className: session.className || '',
+    completedAt: session.completedAt || new Date().toISOString(),
+    finalScore,
+    isPassed,
+    kktpScore: exam.kktpScore || 75,
+    correctCount,
+    wrongCount,
+    emptyCount,
+    totalQuestions: questionsInPkg.length,
+    breakdownByCognitive,
+    questionDetails,
+    violationsRecorded: session.violations || [],
+  };
+
+  db.examResults[sessionKey] = result;
+  saveDatabase();
+  await persistDocToFirestore('exam_sessions', sessionKey, session);
+  await persistDocToFirestore('exam_results', sessionKey, result);
+
+  return {
+    status: 200 as const,
+    result: {
+      finalScore: result.finalScore,
+      isPassed: result.isPassed,
+      correctCount,
+      wrongCount,
+      emptyCount,
+      totalQuestions: questionsInPkg.length,
+      isPublished: exam.isPublishedResults,
+    },
+  };
+}
 
 // Submit Exam & Auto-grading
 app.post('/api/exams/:id/submit', async (req, res) => {
@@ -2693,181 +2916,14 @@ app.post('/api/exams/:id/submit', async (req, res) => {
     });
   }
 
-  const exam = db.exams.find((e: any) => e.id === examId);
-  const student = db.users.find((u: any) => u.id === studentId);
-
-  if (!exam || !session) {
-    return res.status(404).json({ error: 'Data ujian atau sesi tidak ditemukan.' });
+  const graded = await finalizeAndGradeExamSession(examId, studentId, answers);
+  if ('error' in graded) {
+    return res.status(graded.status).json({ error: graded.error });
   }
-
-  // Update final answers
-  if (answers) session.answers = { ...session.answers, ...answers };
-  session.status = 'completed';
-  session.completedAt = new Date().toISOString();
-
-  // Evaluate answers against master questions
-  const pkg = db.examPackages[sessionKey];
-  const questionsInPkg = pkg ? pkg.questions : [];
-
-  let totalPointsEarned = 0;
-  let maxPossiblePoints = 0;
-  let correctCount = 0;
-  let wrongCount = 0;
-  let emptyCount = 0;
-
-  const breakdownByCognitive: Record<string, { total: number; correct: number }> = {
-    LOTS: { total: 0, correct: 0 },
-    MOTS: { total: 0, correct: 0 },
-    HOTS: { total: 0, correct: 0 },
-  };
-
-  const useMinusSystem = Boolean(exam.scoringConfig?.useMinusSystem);
-  const minusValue = useMinusSystem ? Math.abs(Number(exam.scoringConfig?.minusValue) || 0) : 0;
-  const pgKompleksMode = exam.scoringConfig?.pgKompleksMode === 'exact' ? 'exact' : 'partial';
-
-  const questionDetails = questionsInPkg.map((q: any) => {
-    // Find master question with correct answer
-    const master = db.questions.find((mq: any) => mq.id === q.id);
-    const studentAns = session.answers[q.id];
-    const cogLevel = master?.cognitiveLevel || q.cognitiveLevel || 'MOTS';
-    const configuredWeight = exam.scoringConfig?.weights?.[cogLevel];
-    const points =
-      typeof configuredWeight === 'number' && !Number.isNaN(configuredWeight) && configuredWeight >= 0
-        ? configuredWeight
-        : (master?.points || 10);
-    maxPossiblePoints += points;
-
-    if (!breakdownByCognitive[cogLevel]) {
-      breakdownByCognitive[cogLevel] = { total: 0, correct: 0 };
-    }
-    breakdownByCognitive[cogLevel].total += 1;
-
-    let isCorrect = false;
-    let scoreEarned = 0;
-    let pendingManualGrade = false;
-
-    const isUnanswered =
-      studentAns === undefined ||
-      studentAns === null ||
-      studentAns === '' ||
-      (Array.isArray(studentAns) && studentAns.length === 0);
-
-    if (isUnanswered) {
-      emptyCount++;
-    } else if (master?.type === 'pg') {
-      if (String(studentAns).trim().toUpperCase() === String(master.correctAnswer).trim().toUpperCase()) {
-        isCorrect = true;
-        scoreEarned = points;
-        correctCount++;
-        breakdownByCognitive[cogLevel].correct += 1;
-      } else {
-        wrongCount++;
-        if (useMinusSystem) scoreEarned = -minusValue;
-      }
-    } else if (master?.type === 'pg_kompleks') {
-      // Array of selections
-      const correctArr = Array.isArray(master.correctAnswer)
-        ? Array.from(new Set(master.correctAnswer.map(String))).sort()
-        : [];
-      const studentArr = Array.isArray(studentAns)
-        ? Array.from(new Set(studentAns.map(String))).sort()
-        : [];
-
-      if (correctArr.length > 0 && JSON.stringify(correctArr) === JSON.stringify(studentArr)) {
-        isCorrect = true;
-        scoreEarned = points;
-        correctCount++;
-        breakdownByCognitive[cogLevel].correct += 1;
-      } else {
-        wrongCount++;
-        if (pgKompleksMode === 'exact') {
-          scoreEarned = useMinusSystem ? -minusValue : 0;
-        } else if (correctArr.length > 0) {
-          // Sistem Kredit Parsial: proporsi jawaban benar sesuai jumlah kunci jawaban benar (mis. 2/3 * bobot)
-          const matches = studentArr.filter((item: string) => correctArr.includes(item)).length;
-          const wrongSelected = studentArr.length - matches;
-          const partialPoints = matches > 0 ? (matches / correctArr.length) * points : 0;
-          const penalty = useMinusSystem ? wrongSelected * minusValue : 0;
-          scoreEarned = Number((partialPoints - penalty).toFixed(4));
-        }
-      }
-    } else if (master?.type === 'benar_salah') {
-      if (String(studentAns) === String(master.correctAnswer)) {
-        isCorrect = true;
-        scoreEarned = points;
-        correctCount++;
-        breakdownByCognitive[cogLevel].correct += 1;
-      } else {
-        wrongCount++;
-        if (useMinusSystem) scoreEarned = -minusValue;
-      }
-    } else if (master?.type === 'esai') {
-      pendingManualGrade = true;
-      scoreEarned = Math.round(points * 0.8); // initial baseline for AI/teacher review
-      totalPointsEarned += scoreEarned;
-    }
-
-    if (!pendingManualGrade) {
-      totalPointsEarned += scoreEarned;
-    }
-
-    return {
-      questionId: q.id,
-      questionCode: master?.code || q.code || '',
-      number: q.number,
-      cognitiveLevel: cogLevel,
-      subchapterId: master?.subchapterId ?? null,
-      competencyId: master?.competencyId ?? null,
-      studentAnswer: studentAns ?? null,
-      isCorrect,
-      scoreEarned,
-      maxPoints: points,
-      pendingManualGrade,
-    };
-  });
-
-  const finalScore =
-    maxPossiblePoints > 0
-      ? Math.round((totalPointsEarned / maxPossiblePoints) * (exam.maxScore || 100))
-      : 0;
-  const isPassed = finalScore >= (exam.kktpScore || 75);
-
-  const result = {
-    id: `res-${Date.now()}`,
-    examId,
-    studentId,
-    studentName: session.studentName || '',
-    studentNis: session.studentNis || '',
-    className: session.className || '',
-    completedAt: session.completedAt || new Date().toISOString(),
-    finalScore,
-    isPassed,
-    kktpScore: exam.kktpScore || 75,
-    correctCount,
-    wrongCount,
-    emptyCount,
-    totalQuestions: questionsInPkg.length,
-    breakdownByCognitive,
-    questionDetails,
-    violationsRecorded: session.violations || [],
-  };
-
-  db.examResults[sessionKey] = result;
-  saveDatabase();
-  await persistDocToFirestore('exam_sessions', sessionKey, session);
-  await persistDocToFirestore('exam_results', sessionKey, result);
 
   res.json({
     success: true,
-    result: {
-      finalScore: result.finalScore,
-      isPassed: result.isPassed,
-      correctCount,
-      wrongCount,
-      emptyCount,
-      totalQuestions: questionsInPkg.length,
-      isPublished: exam.isPublishedResults,
-    },
+    result: graded.result,
   });
 });
 
@@ -2974,28 +3030,103 @@ app.get('/api/exams/:id/monitoring', (req, res) => {
   });
 });
 
-// Teacher action: Reset student session or add time
+// Teacher action: Adjust remaining time, force-finish exam, or reset student session
 app.post('/api/exams/:id/manage-student', async (req, res) => {
   const { id: examId } = req.params;
-  const { studentId, action, additionalMinutes } = req.body;
+  const { studentId, action, additionalMinutes, targetMinutes } = req.body;
 
   const sessionKey = `${examId}_${studentId}`;
   const session = db.examSessions[sessionKey];
 
-  if (action === 'ADD_TIME') {
-    if (session) {
-      session.remainingSeconds = (session.remainingSeconds || 0) + (Number(additionalMinutes) || 10) * 60;
-      saveDatabase();
-      await persistDocToFirestore('exam_sessions', sessionKey, { remainingSeconds: session.remainingSeconds });
-      return res.json({ success: true, message: `Berhasil menambahkan waktu ${additionalMinutes} menit.` });
+  if (action === 'ADD_TIME' || action === 'SUBTRACT_TIME') {
+    if (!session) {
+      return res.status(404).json({ error: 'Sesi siswa belum dimulai atau tidak ditemukan.' });
     }
+    if (session.status === 'completed') {
+      return res.status(400).json({ error: 'Ujian sudah selesai. Gunakan Reset Sesi jika ingin mengulang.' });
+    }
+    const deltaMinutes =
+      action === 'SUBTRACT_TIME'
+        ? -Math.abs(Number(additionalMinutes) || 5)
+        : Number(additionalMinutes) || 5;
+    session.remainingSeconds = Math.max(0, (session.remainingSeconds || 0) + Math.round(deltaMinutes * 60));
+    session.timeAdjustedAt = new Date().toISOString();
+    saveDatabase();
+    await persistDocToFirestore('exam_sessions', sessionKey, {
+      remainingSeconds: session.remainingSeconds,
+      timeAdjustedAt: session.timeAdjustedAt,
+    });
+    const absMinutes = Math.abs(deltaMinutes);
+    return res.json({
+      success: true,
+      remainingSeconds: session.remainingSeconds,
+      message:
+        deltaMinutes >= 0
+          ? `Berhasil menambahkan waktu ${absMinutes} menit.`
+          : `Berhasil mengurangi waktu ${absMinutes} menit.`,
+    });
+  } else if (action === 'SET_TIME') {
+    if (!session) {
+      return res.status(404).json({ error: 'Sesi siswa belum dimulai atau tidak ditemukan.' });
+    }
+    if (session.status === 'completed') {
+      return res.status(400).json({ error: 'Ujian sudah selesai. Gunakan Reset Sesi jika ingin mengulang.' });
+    }
+    const mins = Number(targetMinutes ?? additionalMinutes);
+    if (!Number.isFinite(mins) || mins < 0) {
+      return res.status(400).json({ error: 'Masukkan sisa waktu ujian (menit) yang valid.' });
+    }
+    session.remainingSeconds = Math.max(0, Math.round(mins * 60));
+    session.timeAdjustedAt = new Date().toISOString();
+    saveDatabase();
+    await persistDocToFirestore('exam_sessions', sessionKey, {
+      remainingSeconds: session.remainingSeconds,
+      timeAdjustedAt: session.timeAdjustedAt,
+    });
+    return res.json({
+      success: true,
+      remainingSeconds: session.remainingSeconds,
+      message: `Sisa waktu ujian siswa diatur menjadi ${Math.round(mins * 10) / 10} menit.`,
+    });
+  } else if (action === 'FORCE_SUBMIT') {
+    if (!session) {
+      return res.status(404).json({ error: 'Siswa belum memulai ujian.' });
+    }
+    if (session.status === 'completed') {
+      return res.status(400).json({ error: 'Ujian siswa sudah berakhir sebelumnya.' });
+    }
+    const graded = await finalizeAndGradeExamSession(examId, studentId);
+    if ('error' in graded) {
+      return res.status(graded.status).json({ error: graded.error });
+    }
+    return res.json({
+      success: true,
+      result: graded.result,
+      message: 'Ujian siswa berhasil diakhiri paksa dan jawaban telah dinilai.',
+    });
   } else if (action === 'RESET_SESSION') {
+    const remSessionKey = `rem_${examId}_${studentId}`;
     delete db.examSessions[sessionKey];
     delete db.examResults[sessionKey];
+    delete db.examPackages[sessionKey];
+    delete db.examSessions[remSessionKey];
+    delete db.examPackages[remSessionKey];
+    if (db.remedialAssignments && db.remedialAssignments[sessionKey]) {
+      delete db.remedialAssignments[sessionKey];
+    }
+    lastSessionDigest.delete(sessionKey);
+    lastSessionPersistAt.delete(sessionKey);
     saveDatabase();
-    await deleteDocFromFirestore('exam_sessions', sessionKey);
-    await deleteDocFromFirestore('exam_results', sessionKey);
-    return res.json({ success: true, message: 'Sesi siswa berhasil direset. Siswa dapat memulai ulang.' });
+    await Promise.all([
+      deleteDocFromFirestore('exam_sessions', sessionKey),
+      deleteDocFromFirestore('exam_results', sessionKey),
+      deleteDocFromFirestore('exam_sessions', remSessionKey),
+      deleteDocFromFirestore('remedial_assignments', sessionKey),
+    ]);
+    return res.json({
+      success: true,
+      message: 'Sesi & hasil ujian siswa berhasil direset. Siswa dapat mengulang ujian dari awal.',
+    });
   }
 
   res.status(400).json({ error: 'Aksi tidak valid.' });
